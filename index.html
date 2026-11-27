@@ -1,0 +1,381 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>सवाल-जवाब</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; font-family: system-ui, "Noto Sans Devanagari", sans-serif; background: #0f172a; color: #e2e8f0; }
+  h1 { font-size: 20px; margin: 0; }
+  button { padding: 11px 16px; border: 0; border-radius: 10px; cursor: pointer; background: #3b82f6; color: #fff; font: inherit; font-weight: 600; }
+  button.ghost { background: #334155; padding: 7px 12px; font-size: 13px; }
+  button:disabled { opacity: .5; }
+  .google { background: #fff; color: #1f2937; padding: 12px 20px; }
+  input { flex: 1; min-width: 0; padding: 12px; border-radius: 10px; border: 1px solid #334155; background: #0f172a; color: inherit; font: inherit; }
+  .center { min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 20px; text-align: center; }
+  .meta { font-size: 13px; color: #94a3b8; }
+  .err { color: #f87171; font-size: 14px; min-height: 18px; }
+  #app { height: 100%; display: flex; flex-direction: column; max-width: 720px; margin: 0 auto; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 16px; background: #1e293b; }
+  header small { display: block; color: #94a3b8; font-size: 12px; }
+  .chat { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 14px; }
+  .msg { max-width: 85%; padding: 10px 12px; border-radius: 12px; white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
+  .msg small { display: block; margin-top: 6px; font-size: 11px; opacity: .6; }
+  .msg.user { align-self: flex-end; background: #3b82f6; }
+  .msg.bot { align-self: flex-start; background: #334155; }
+  form { display: flex; gap: 8px; padding: 10px 14px calc(10px + env(safe-area-inset-bottom)); background: #1e293b; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+
+<!-- लॉगिन -->
+<div id="loginView" class="center">
+  <h1>सवाल-जवाब</h1>
+  <p class="meta">सवाल पूछने के लिए Google से लॉगिन करें</p>
+  <button id="gLogin" class="google">Google से लॉगिन करें</button>
+  <p id="err" class="err"></p>
+</div>
+
+<!-- चैट -->
+<div id="app" hidden>
+  <header>
+    <div><h1>सवाल-जवाब</h1><small id="who"></small></div>
+    <button id="logout" class="ghost">लॉगआउट</button>
+  </header>
+  <div id="chat" class="chat"></div>
+  <form id="askForm">
+    <input id="q" placeholder="अपना सवाल लिखें..." autocomplete="off">
+    <button id="sendBtn">भेजें</button>
+  </form>
+</div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import {
+  getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, signOut, onAuthStateChanged
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import {
+  getFirestore, collection, addDoc, doc, onSnapshot, serverTimestamp
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+
+// ---------- कॉन्फ़िग ----------
+const firebaseConfig = {
+  apiKey: "AIzaSyCS14MlIHUrA1Swhb_423unD7jUXUwOc60",
+  authDomain: "dd-app-7861e.firebaseapp.com",
+  projectId: "dd-app-7861e",
+  storageBucket: "dd-app-7861e.firebasestorage.app",
+  messagingSenderId: "423047873102",
+  appId: "1:423047873102:web:4504a6dec1e2e0801d391f"
+};
+
+const STRONG = 0.85;     // इससे ज़्यादा मेल हो तो सेव जवाब सीधे दें
+const THRESHOLD = 0.55;  // इससे कम मेल हो तो जवाब "नहीं मिला" माना जाए
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const $ = (id) => document.getElementById(id);
+
+// ---------- मिलान (हिंदी + अंग्रेज़ी) ----------
+function normalize(t) {
+  return (t || "").toLowerCase().replace(/[।?!.,;:'"()\-_\/\\|]/g, " ").replace(/\s+/g, " ").trim();
+}
+function grams(s, n = 3) {
+  const p = ` ${s} `, set = new Set();
+  for (let i = 0; i <= p.length - n; i++) set.add(p.slice(i, i + n));
+  return set;
+}
+function dice(a, b) {
+  if (!a.size || !b.size) return 0;
+  let c = 0; for (const x of a) if (b.has(x)) c++;
+  return (2 * c) / (a.size + b.size);
+}
+function tokenScore(a, b) {
+  const A = new Set(a.split(" ")), B = new Set(b.split(" "));
+  let c = 0; for (const x of A) if (B.has(x)) c++;
+  return c / Math.max(A.size, B.size);
+}
+function similarity(q1, q2) {
+  const a = normalize(q1), b = normalize(q2);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  return 0.6 * dice(grams(a), grams(b)) + 0.4 * tokenScore(a, b);
+}
+function topMatches(question, list, k = 4, min = 0.2) {
+  return list
+    .map((it) => ({ it, s: similarity(question, it.question) }))
+    .filter((x) => x.s >= min)
+    .sort((a, b) => b.s - a.s)
+    .slice(0, k);
+}
+
+// ---------- लॉगिन ----------
+$("gLogin").onclick = async () => {
+  $("err").textContent = "";
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+  try {
+    await signInWithPopup(auth, provider);
+  } catch (e) {
+    if (e.code === "auth/popup-blocked" || e.code === "auth/operation-not-supported-in-this-environment") {
+      signInWithRedirect(auth, provider);
+    } else if (e.code !== "auth/popup-closed-by-user" && e.code !== "auth/cancelled-popup-request") {
+      $("err").textContent = "लॉगिन नहीं हुआ: " + (e.code || e.message);
+    }
+  }
+};
+$("logout").onclick = () => signOut(auth);
+
+let qaList = [];
+let unsubs = [];
+let currentUser = null;
+let aiCfg = { enabled: false, url: "", model: "llama3.2" };
+
+onAuthStateChanged(auth, (user) => {
+  unsubs.forEach((u) => u()); unsubs = [];
+  currentUser = user;
+  if (!user) {
+    $("loginView").hidden = false; $("app").hidden = true;
+    $("chat").innerHTML = "";
+    qaList = [];
+    return;
+  }
+  $("loginView").hidden = true; $("app").hidden = false;
+  $("who").textContent = user.displayName || user.email;
+  addMsg("नमस्ते! अपना सवाल पूछिए।", "bot");
+
+  unsubs.push(onSnapshot(collection(db, "qa"), (s) => {
+    qaList = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+  }, () => addMsg("सवालों की सूची लोड नहीं हो सकी।", "bot")));
+
+  // एडमिन की AI सेटिंग (Ollama का पता, मॉडल, चालू/बंद)
+  unsubs.push(onSnapshot(doc(db, "settings", "ai"), (s) => {
+    const d = s.exists() ? s.data() : {};
+    aiCfg = { enabled: !!d.enabled, url: d.url || "", model: d.model || "llama3.2" };
+  }, () => { aiCfg.enabled = false; }));
+});
+
+// ---------- चैट ----------
+function addMsg(text, who, note) {
+  const div = document.createElement("div");
+  div.className = "msg " + who;
+  div.textContent = text;
+  if (note) { const s = document.createElement("small"); s.textContent = note; div.appendChild(s); }
+  $("chat").appendChild(div);
+  $("chat").scrollTop = $("chat").scrollHeight;
+  return div;
+}
+
+// =====================================================
+//   मौसम (Open-Meteo, बिना API-key के)
+// =====================================================
+const WEATHER_WORDS = /मौसम|weather|तापमान|temperature/i;
+const STOP = new Set((
+  "मौसम तापमान कैसा कैसी क्या है हैं का की के में आज कल अभी रहेगा रहेगी रहेंगे बताओ बताइए बताइये कृपया यहाँ यहां आजकल इस समय " +
+  "weather temperature today tomorrow what whats how is the in of at for like will be please tell me now current right"
+).split(" "));
+
+const CITIES = {
+  "दिल्ली": [28.61, 77.21], "delhi": [28.61, 77.21],
+  "मुंबई": [19.08, 72.88], "mumbai": [19.08, 72.88],
+  "कोलकाता": [22.57, 88.36], "kolkata": [22.57, 88.36],
+  "चेन्नई": [13.08, 80.27], "chennai": [13.08, 80.27],
+  "बेंगलुरु": [12.97, 77.59], "bangalore": [12.97, 77.59], "bengaluru": [12.97, 77.59],
+  "हैदराबाद": [17.38, 78.48], "hyderabad": [17.38, 78.48],
+  "भोपाल": [23.26, 77.41], "bhopal": [23.26, 77.41],
+  "इंदौर": [22.72, 75.86], "indore": [22.72, 75.86],
+  "मुरैना": [26.50, 78.00], "morena": [26.50, 78.00],
+  "ग्वालियर": [26.22, 78.18], "gwalior": [26.22, 78.18],
+  "आगरा": [27.18, 78.01], "agra": [27.18, 78.01],
+  "जयपुर": [26.91, 75.79], "jaipur": [26.91, 75.79],
+  "लखनऊ": [26.85, 80.95], "lucknow": [26.85, 80.95],
+  "कानपुर": [26.45, 80.33], "kanpur": [26.45, 80.33],
+  "पटना": [25.59, 85.14], "patna": [25.59, 85.14],
+  "अहमदाबाद": [23.02, 72.57], "ahmedabad": [23.02, 72.57],
+  "पुणे": [18.52, 73.86], "pune": [18.52, 73.86],
+  "चंडीगढ़": [30.73, 76.78], "chandigarh": [30.73, 76.78],
+  "वाराणसी": [25.32, 82.97], "varanasi": [25.32, 82.97]
+};
+
+function weatherDesc(c) {
+  if (c === 0) return "साफ़ आसमान";
+  if (c <= 3) return "कुछ बादल";
+  if (c <= 48) return "कोहरा";
+  if (c <= 57) return "हल्की फुहार";
+  if (c <= 67) return "बारिश";
+  if (c <= 77) return "बर्फ़बारी";
+  if (c <= 82) return "तेज़ बारिश";
+  return "आंधी या गरज के साथ बारिश";
+}
+
+function getPos() {
+  return new Promise((res, rej) => {
+    if (!navigator.geolocation) return rej(new Error("no geolocation"));
+    navigator.geolocation.getCurrentPosition((p) => res(p.coords), rej, { timeout: 10000 });
+  });
+}
+
+async function geocode(name) {
+  const key = name.toLowerCase();
+  if (CITIES[key]) return { name, lat: CITIES[key][0], lon: CITIES[key][1] };
+  const r = await fetch(
+    "https://geocoding-api.open-meteo.com/v1/search?count=1&language=hi&format=json&name=" + encodeURIComponent(name)
+  );
+  const j = await r.json();
+  const g = j.results && j.results[0];
+  return g ? { name: g.name, lat: g.latitude, lon: g.longitude } : null;
+}
+
+async function getWeather(q) {
+  const words = normalize(q).split(" ").filter(Boolean);
+  const wantTomorrow = words.includes("कल") || words.includes("tomorrow");
+  const cityText = words.filter((w) => !STOP.has(w)).join(" ");
+
+  let place;
+  if (cityText) {
+    place = await geocode(cityText);
+    if (!place) return "यह शहर नहीं मिला। शहर का नाम दोबारा लिखें।";
+  } else {
+    try {
+      const c = await getPos();
+      place = { name: "आपके स्थान", lat: c.latitude, lon: c.longitude };
+    } catch (e) {
+      return "किस शहर का मौसम चाहिए? शहर का नाम लिखें, जैसे: दिल्ली का मौसम।";
+    }
+  }
+
+  const url = "https://api.open-meteo.com/v1/forecast?latitude=" + place.lat + "&longitude=" + place.lon +
+    "&current=temperature_2m,apparent_temperature,relative_humidity_2m,weather_code,wind_speed_10m" +
+    "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+    "&timezone=auto&forecast_days=2";
+  const r = await fetch(url);
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const j = await r.json();
+  const rain = (i) => {
+    const p = j.daily.precipitation_probability_max && j.daily.precipitation_probability_max[i];
+    return p != null ? `, बारिश की संभावना ${p}%` : "";
+  };
+
+  if (wantTomorrow) {
+    return `कल ${place.name} में: ${weatherDesc(j.daily.weather_code[1])}, अधिकतम ${j.daily.temperature_2m_max[1]}°C, ` +
+           `न्यूनतम ${j.daily.temperature_2m_min[1]}°C${rain(1)}।`;
+  }
+  const c = j.current;
+  return `${place.name} में अभी तापमान ${c.temperature_2m}°C (महसूस ${c.apparent_temperature}°C) है, ${weatherDesc(c.weather_code)}, ` +
+         `नमी ${c.relative_humidity_2m}%, हवा ${c.wind_speed_10m} km/h।\n` +
+         `आज: अधिकतम ${j.daily.temperature_2m_max[0]}°C, न्यूनतम ${j.daily.temperature_2m_min[0]}°C${rain(0)}।`;
+}
+
+// =====================================================
+//   AI से सोचकर जवाब (सेव डेटा के आधार पर, RAG)
+// =====================================================
+function aiBase() {
+  return aiCfg.url.trim().replace(/\/api.*$/i, "").replace(/\/+$/, "");
+}
+
+async function askRAG(question, items) {
+  const context = items
+    .map((x, i) => `${i + 1}. सवाल: ${x.question}\n   जवाब: ${x.answer}`)
+    .join("\n");
+  const system =
+    "तुम एक मददगार सहायक हो। सिर्फ़ नीचे दी गई 'जानकारी' के आधार पर यूज़र के सवाल का जवाब दो। " +
+    "जवाब उसी भाषा में दो जिसमें यूज़र ने सवाल पूछा है, छोटा, साफ़ और अपने शब्दों में। " +
+    "जानकारी में न हो तो कोई अंदाज़ा मत लगाओ, सिर्फ़ यह शब्द लिखो: NOT_FOUND";
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 60000);
+  try {
+    const r = await fetch(aiBase() + "/api/chat", {
+      method: "POST",
+      signal: ctrl.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: aiCfg.model || "llama3.2",
+        stream: false,
+        options: { temperature: 0.2 },
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: "जानकारी:\n" + context + "\n\nयूज़र का सवाल: " + question }
+        ]
+      })
+    });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const j = await r.json();
+    return ((j.message && j.message.content) || "").trim();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------- सवाल भेजना ----------
+$("askForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const q = $("q").value.trim();
+  if (!q || !currentUser) return;
+  $("q").value = "";
+  addMsg(q, "user");
+
+  // 1) मौसम: लाइव जानकारी
+  if (WEATHER_WORDS.test(q)) {
+    const wait = addMsg("मौसम देख रहा हूँ...", "bot");
+    try {
+      const ans = await getWeather(q);
+      wait.remove();
+      addMsg(ans, "bot", "मौसम सेवा (Open-Meteo) से");
+    } catch (err) {
+      wait.remove();
+      addMsg("मौसम की जानकारी अभी नहीं मिल पा रही। थोड़ी देर बाद कोशिश करें।", "bot");
+    }
+    return;
+  }
+
+  const top = topMatches(q, qaList);
+  const best = top[0];
+  const score = best ? best.s : 0;
+
+  // 2) लगभग हूबहू मेल: सेव जवाब सीधे
+  if (best && score >= STRONG) {
+    addMsg(best.it.answer, "bot", `सेव किया हुआ जवाब (समानता ${(score * 100).toFixed(0)}%)`);
+    return;
+  }
+
+  // 3) AI सेव जानकारी पढ़कर सोचे और जवाब दे
+  if (aiCfg.enabled && aiCfg.url && top.length) {
+    const wait = addMsg("सोच रहा हूँ...", "bot");
+    try {
+      const ans = await askRAG(q, top.map((x) => x.it));
+      wait.remove();
+      if (ans && !/NOT_FOUND/i.test(ans)) {
+        addMsg(ans, "bot", "AI ने सेव जानकारी के आधार पर जवाब दिया");
+        return;
+      }
+    } catch (err) {
+      wait.remove();
+    }
+  }
+
+  // 4) AI बंद/फेल: ठीक-ठाक मेल हो तो सेव जवाब
+  if (best && score >= THRESHOLD) {
+    addMsg(best.it.answer, "bot", `सेव किया हुआ जवाब (समानता ${(score * 100).toFixed(0)}%)`);
+    return;
+  }
+
+  // 5) जवाब नहीं मिला: एडमिन के लिए दर्ज करें
+  try {
+    await addDoc(collection(db, "unanswered"), {
+      question: q.slice(0, 500),
+      userEmail: currentUser.email || "",
+      userName: currentUser.displayName || "",
+      createdAt: serverTimestamp()
+    });
+    addMsg("इस सवाल का जवाब अभी उपलब्ध नहीं है। आपका सवाल एडमिन को भेज दिया गया है।", "bot");
+  } catch (err) {
+    addMsg("इस सवाल का जवाब अभी उपलब्ध नहीं है।", "bot");
+  }
+});
+</script>
+</body>
+</html>
